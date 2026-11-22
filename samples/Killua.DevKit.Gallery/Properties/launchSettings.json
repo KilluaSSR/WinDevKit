@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "Killua.DevKit.Gallery (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "Killua.DevKit.Gallery (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}

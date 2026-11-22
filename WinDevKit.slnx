@@ -1,0 +1,15 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Killua.DevKit.Core/Killua.DevKit.Core.csproj" />
+    <Project Path="src/Killua.DevKit.Generators/Killua.DevKit.Generators.csproj" />
+    <Project Path="src/Killua.DevKit.Reactor/Killua.DevKit.Reactor.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/Killua.DevKit.Gallery/Killua.DevKit.Gallery.csproj" />
+    <Project Path="samples/Killua.DevKit.SampleModule/Killua.DevKit.SampleModule.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Killua.DevKit.Core.Tests/Killua.DevKit.Core.Tests.csproj" />
+    <Project Path="tests/Killua.DevKit.Generators.Tests/Killua.DevKit.Generators.Tests.csproj" />
+  </Folder>
+</Solution>
