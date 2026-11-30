@@ -7,12 +7,8 @@ using Microsoft.Win32;
 
 namespace Killua.DevKit.Registry;
 
-/// <summary>
-/// Typed registry access with explicit access-denied handling. Prefer this over raw <see cref="RegistryKey"/> calls so
-/// HKCU/HKLM permission failures surface as <see cref="DevKitAccessDeniedException"/> instead of random IO errors.
-/// </summary>
 [DevKitService]
-[SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "Registered as a DI service.")]
+[SuppressMessage("Performance", "CA1822:Mark members as static")]
 public sealed class RegistryService
 {
     public bool KeyExists(RegistryPath path)
@@ -52,7 +48,7 @@ public sealed class RegistryService
             }
 
             var raw = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-            return raw is null ? fallback : ConvertValue<T>(raw) ?? fallback;
+            return raw is not null && TryConvertValue<T>(raw, out var converted) ? converted : fallback;
         }
         catch (Exception exception) when (IsAccessFailure(exception))
         {
@@ -78,8 +74,7 @@ public sealed class RegistryService
                 return false;
             }
 
-            value = ConvertValue<T>(raw);
-            return value is not null;
+            return TryConvertValue(raw, out value);
         }
         catch (Exception exception) when (IsAccessFailure(exception))
         {
@@ -259,11 +254,14 @@ public sealed class RegistryService
     {
         bool => RegistryValueKind.DWord,
         int => RegistryValueKind.DWord,
+        uint => RegistryValueKind.DWord,
         long => RegistryValueKind.QWord,
+        ulong => RegistryValueKind.QWord,
         string => RegistryValueKind.String,
+        Guid => RegistryValueKind.String,
         string[] => RegistryValueKind.MultiString,
         byte[] => RegistryValueKind.Binary,
-        Enum @enum => Type.GetTypeCode(Enum.GetUnderlyingType(@enum.GetType())) == TypeCode.Int64
+        Enum @enum => Is64BitEnum(@enum.GetType())
             ? RegistryValueKind.QWord
             : RegistryValueKind.DWord,
         _ => RegistryValueKind.String
@@ -273,15 +271,31 @@ public sealed class RegistryService
     {
         null => null,
         bool boolean => boolean ? 1 : 0,
-        Enum @enum => Convert.ToInt64(@enum, CultureInfo.InvariantCulture),
+        uint unsigned32 => unchecked((int)unsigned32),
+        ulong unsigned64 => unchecked((long)unsigned64),
+        Guid guid => guid.ToString("D"),
+        Enum @enum => ConvertEnumForStorage(@enum),
         _ => value
     };
 
-    private static T? ConvertValue<T>(object raw)
+    private static object ConvertEnumForStorage(Enum @enum) =>
+        Type.GetTypeCode(Enum.GetUnderlyingType(@enum.GetType())) switch
+        {
+            TypeCode.Int64 => (object)Convert.ToInt64(@enum, CultureInfo.InvariantCulture),
+            TypeCode.UInt64 => (object)unchecked((long)Convert.ToUInt64(@enum, CultureInfo.InvariantCulture)),
+            TypeCode.UInt32 => (object)unchecked((int)Convert.ToUInt32(@enum, CultureInfo.InvariantCulture)),
+            _ => (object)Convert.ToInt32(@enum, CultureInfo.InvariantCulture)
+        };
+
+    private static bool Is64BitEnum(Type enumType) =>
+        Type.GetTypeCode(Enum.GetUnderlyingType(enumType)) is TypeCode.Int64 or TypeCode.UInt64;
+
+    private static bool TryConvertValue<T>(object raw, out T? result)
     {
         if (raw is T typed)
         {
-            return typed;
+            result = typed;
+            return true;
         }
 
         var targetType = Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T);
@@ -290,45 +304,93 @@ public sealed class RegistryService
         {
             if (targetType == typeof(string))
             {
-                return (T)(object)raw.ToString()!;
+                result = (T)(object)raw.ToString()!;
+                return true;
             }
 
             if (targetType == typeof(bool))
             {
-                return (T)(object)(raw switch
+                switch (raw)
                 {
-                    bool boolean => boolean,
-                    int number => number != 0,
-                    string text => bool.TryParse(text, out var parsed) && parsed,
-                    _ => false
-                });
+                    case bool boolean:
+                        result = (T)(object)boolean;
+                        return true;
+                    case int number:
+                        result = (T)(object)(number != 0);
+                        return true;
+                    case long longNumber:
+                        result = (T)(object)(longNumber != 0);
+                        return true;
+                    case string text when bool.TryParse(text, out var parsed):
+                        result = (T)(object)parsed;
+                        return true;
+                    default:
+                        result = default;
+                        return false;
+                }
+            }
+
+            if (targetType == typeof(uint) && raw is int signed32)
+            {
+                result = (T)(object)unchecked((uint)signed32);
+                return true;
+            }
+
+            if (targetType == typeof(ulong) && raw is long signed64)
+            {
+                result = (T)(object)unchecked((ulong)signed64);
+                return true;
             }
 
             if (targetType == typeof(string[]))
             {
-                return raw is string[] values ? (T)(object)values : (T)(object)new[] { raw.ToString()! };
+                result = raw is string[] values ? (T)(object)values : (T)(object)new[] { raw.ToString()! };
+                return true;
             }
 
             if (targetType == typeof(byte[]))
             {
-                return raw is byte[] bytes ? (T)(object)bytes : default;
+                if (raw is byte[] bytes)
+                {
+                    result = (T)(object)bytes;
+                    return true;
+                }
+
+                result = default;
+                return false;
             }
 
             if (targetType == typeof(Guid))
             {
-                return (T)(object)Guid.Parse(raw.ToString()!);
+                if (Guid.TryParse(raw.ToString(), out var guid))
+                {
+                    result = (T)(object)guid;
+                    return true;
+                }
+
+                result = default;
+                return false;
             }
 
             if (targetType.IsEnum)
             {
-                return (T)Enum.ToObject(targetType, raw);
+                var underlying = Enum.GetUnderlyingType(targetType);
+                var converted = underlying == typeof(ulong) && raw is long rawLong
+                    ? unchecked((ulong)rawLong)
+                    : underlying == typeof(uint) && raw is int rawInt
+                        ? unchecked((uint)rawInt)
+                        : Convert.ChangeType(raw, underlying, CultureInfo.InvariantCulture);
+                result = (T)Enum.ToObject(targetType, converted);
+                return true;
             }
 
-            return (T)System.Convert.ChangeType(raw, targetType, CultureInfo.InvariantCulture);
+            result = (T)Convert.ChangeType(raw, targetType, CultureInfo.InvariantCulture);
+            return true;
         }
         catch (Exception exception) when (exception is FormatException or InvalidCastException or OverflowException or ArgumentException)
         {
-            return default;
+            result = default;
+            return false;
         }
     }
 }

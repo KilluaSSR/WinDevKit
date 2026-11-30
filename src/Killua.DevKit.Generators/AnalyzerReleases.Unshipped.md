@@ -12,3 +12,7 @@ DK1004 | DevKit.Navigation | Error | Duplicate route
 DK1007 | DevKit.Settings | Warning | Unsupported setting default
 DK1008 | DevKit.Navigation | Error | Route target must be a Reactor component
 DK1009 | DevKit.Modules | Error | Service must be instantiable
+DK1010 | DevKit.Modules | Error | Scoped service lifetime is not supported
+DK1011 | DevKit.Navigation | Error | Multiple start routes
+DK1012 | DevKit.Navigation | Error | Parameterized route cannot declare a navigation item
+DK1013 | DevKit.Modules | Error | Service does not implement ServiceType

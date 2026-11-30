@@ -4,32 +4,41 @@ using System.Net;
 using System.Net.NetworkInformation;
 using Killua.DevKit.Modules;
 using Killua.DevKit.Mvvm;
+using Killua.DevKit.Threading;
 using Windows.Networking.Connectivity;
 using WinRTNetworkInformation = Windows.Networking.Connectivity.NetworkInformation;
 
 namespace Killua.DevKit.Network;
 
-/// <summary>
-/// Watches link availability with <see cref="NetworkChange"/> and enriches the snapshot with the Windows connectivity
-/// profile (internet access, metered state). Keeps the latest snapshot for synchronous consumers.
-/// </summary>
 [DevKitService(ServiceType = typeof(INetworkMonitor))]
 public sealed class NetworkMonitor : INetworkMonitor
 {
     private readonly StateObservable<NetworkStatus> _changes;
+    private readonly IUiDispatcher? _dispatcher;
+    private readonly Lock _gate = new();
     private NetworkStatus _current;
     private bool _disposed;
 
-    public NetworkMonitor()
+    public NetworkMonitor(IUiDispatcher? dispatcher = null)
     {
+        _dispatcher = dispatcher;
         _current = Capture();
-        _changes = new StateObservable<NetworkStatus>(() => _current);
+        _changes = new StateObservable<NetworkStatus>(() => Current);
 
         NetworkChange.NetworkAddressChanged += OnAddressChanged;
         NetworkChange.NetworkAvailabilityChanged += OnAvailabilityChanged;
     }
 
-    public NetworkStatus Current => _current;
+    public NetworkStatus Current
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _current;
+            }
+        }
+    }
 
     public IDisposable Subscribe(IObserver<NetworkStatus> observer)
     {
@@ -39,38 +48,97 @@ public sealed class NetworkMonitor : INetworkMonitor
 
     public void Refresh()
     {
-        if (_disposed)
-        {
-            return;
-        }
-
         var next = Capture();
-        if (Equals(next, _current))
+
+        lock (_gate)
         {
+            if (_disposed || HasEquivalentSnapshot(_current, next))
+            {
+                return;
+            }
+
+            _current = next;
+        }
+
+        if (_dispatcher is { HasThreadAccess: false })
+        {
+            _dispatcher.TryEnqueue(() => PublishIfCurrent(next));
             return;
         }
 
-        _current = next;
         _changes.Publish(next);
     }
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
         }
 
-        _disposed = true;
         NetworkChange.NetworkAddressChanged -= OnAddressChanged;
         NetworkChange.NetworkAvailabilityChanged -= OnAvailabilityChanged;
+    }
+
+    internal static bool HasEquivalentSnapshot(NetworkStatus left, NetworkStatus right)
+    {
+        if (left.IsConnected != right.IsConnected ||
+            left.HasInternet != right.HasInternet ||
+            left.IsMetered != right.IsMetered ||
+            !string.Equals(left.ConnectionProfileName, right.ConnectionProfileName, StringComparison.Ordinal) ||
+            left.Interfaces.Count != right.Interfaces.Count)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < left.Interfaces.Count; index++)
+        {
+            if (!HasEquivalentInterface(left.Interfaces[index], right.Interfaces[index]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasEquivalentInterface(NetworkInterfaceInfo left, NetworkInterfaceInfo right) =>
+        string.Equals(left.Id, right.Id, StringComparison.Ordinal) &&
+        string.Equals(left.Name, right.Name, StringComparison.Ordinal) &&
+        string.Equals(left.Description, right.Description, StringComparison.Ordinal) &&
+        left.Type == right.Type &&
+        left.Status == right.Status &&
+        left.Speed == right.Speed &&
+        left.SupportsIPv4 == right.SupportsIPv4 &&
+        left.SupportsIPv6 == right.SupportsIPv6 &&
+        string.Equals(left.MacAddress, right.MacAddress, StringComparison.Ordinal) &&
+        left.Addresses.SequenceEqual(right.Addresses) &&
+        left.Gateways.SequenceEqual(right.Gateways) &&
+        left.DnsServers.SequenceEqual(right.DnsServers);
+
+    private void PublishIfCurrent(NetworkStatus status)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+        }
+
+        _changes.Publish(status);
     }
 
     private void OnAddressChanged(object? sender, EventArgs args) => Refresh();
 
     private void OnAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs args) => Refresh();
 
-    [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "WinRT network APIs surface failures as COMException.")]
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
     private static NetworkStatus Capture()
     {
         var interfaces = new List<NetworkInterfaceInfo>();
@@ -152,7 +220,8 @@ public sealed class NetworkMonitor : INetworkMonitor
     {
         try
         {
-            return networkInterface.Speed;
+            var speed = networkInterface.Speed;
+            return speed < 0 ? 0 : speed;
         }
         catch (Exception exception) when (exception is NetworkInformationException or PlatformNotSupportedException)
         {

@@ -19,9 +19,10 @@ internal sealed record ModuleModel(string TypeName, int Order, bool IsValid, Loc
             !symbol.IsAbstract &&
             !symbol.IsStatic &&
             !symbol.IsGenericType &&
+            Models.IsAccessibleFromGeneratedCode(symbol) &&
             symbol.InstanceConstructors.Any(static constructor =>
                 constructor.Parameters.Length == 0 &&
-                constructor.DeclaredAccessibility == Accessibility.Public);
+                constructor.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal);
 
         var order = context.Attributes.Length > 0 ? Models.NamedInt32(context.Attributes[0], "Order") : 0;
 
@@ -35,15 +36,24 @@ internal sealed record NavItemModel(
     int Order,
     string? Group,
     bool Footer,
-    string? Key);
+    string? Key,
+    string? LabelKey,
+    string? GroupKey);
 
 internal sealed record ServiceModel(
     string TypeName,
     string? ServiceTypeName,
     string Lifetime,
     bool IsValid,
+    bool IsScoped,
+    bool IsServiceTypeValid,
+    bool IsLifecycleHandler,
+    bool IsTranslationSource,
     Location? Location)
 {
+    private const string LifecycleHandlerInterface = "Killua.DevKit.Lifecycle.IAppLifecycleHandler";
+    private const string TranslationSourceInterface = "Killua.DevKit.Localization.ITranslationSource";
+
     public static ServiceModel? Create(GeneratorSyntaxContext context)
     {
         if (context.SemanticModel.GetDeclaredSymbol(context.Node) is not INamedTypeSymbol symbol)
@@ -53,8 +63,9 @@ internal sealed record ServiceModel(
 
         var attribute = Models.Find(symbol, "Killua.DevKit.Modules.DevKitServiceAttribute");
         var isViewModel = Models.DerivesFromNamed(symbol, "Killua.DevKit.Mvvm", "DevKitViewModelBase");
+        var isLifecycleHandler = Models.ImplementsInterface(symbol, LifecycleHandlerInterface);
 
-        if (attribute is null && !isViewModel)
+        if (attribute is null && !isViewModel && !isLifecycleHandler)
         {
             return null;
         }
@@ -64,32 +75,54 @@ internal sealed record ServiceModel(
             !symbol.IsAbstract &&
             !symbol.IsStatic &&
             !symbol.IsGenericType &&
+            Models.IsAccessibleFromGeneratedCode(symbol) &&
             symbol.InstanceConstructors.Any(static constructor => constructor.DeclaredAccessibility == Accessibility.Public);
 
-        // A view model without an explicit attribute is a convention registration; skip unusable ones silently.
         if (!isValid && attribute is null)
         {
             return null;
         }
 
-        var lifetime = attribute is null
-            ? "Transient"
-            : attribute.ConstructorArguments.Length > 0 && attribute.ConstructorArguments[0].Value is int value
-                ? value switch
-                {
-                    0 => "Singleton",
-                    1 => "Scoped",
-                    _ => "Transient"
-                }
-                : "Singleton";
+        var isScoped = false;
+        string lifetime;
+        if (attribute is null)
+        {
+            lifetime = isLifecycleHandler ? "Singleton" : "Transient";
+        }
+        else if (attribute.ConstructorArguments.Length > 0 && attribute.ConstructorArguments[0].Value is int value)
+        {
+            switch (value)
+            {
+                case 0:
+                    lifetime = "Singleton";
+                    break;
+                case 1:
+                    lifetime = "Scoped";
+                    isScoped = true;
+                    break;
+                default:
+                    lifetime = "Transient";
+                    break;
+            }
+        }
+        else
+        {
+            lifetime = "Singleton";
+        }
 
         var serviceType = attribute is null ? null : Models.NamedType(attribute, "ServiceType");
+        var isServiceTypeValid = serviceType is null || Models.IsAssignableTo(symbol, serviceType);
+        var isTranslationSource = attribute is not null && Models.ImplementsInterface(symbol, TranslationSourceInterface);
 
         return new ServiceModel(
             Models.FullyQualified(symbol),
             serviceType is null ? null : Models.FullyQualified(serviceType),
             lifetime,
             isValid,
+            isScoped,
+            isServiceTypeValid,
+            isLifecycleHandler,
+            isTranslationSource,
             symbol.Locations.FirstOrDefault());
     }
 }
@@ -135,8 +168,16 @@ internal sealed record RouteModel(
                 Models.NamedInt32(navigation, "Order"),
                 Models.NamedString(navigation, "Group"),
                 Models.NamedBoolean(navigation, "Footer"),
-                Models.NamedString(navigation, "Key"));
+                Models.NamedString(navigation, "Key"),
+                Models.NamedString(navigation, "LabelKey"),
+                Models.NamedString(navigation, "GroupKey"));
         }
+
+        var isValidComponent =
+            Models.DerivesFrom(symbol, "Microsoft.UI.Reactor.Core.Component") &&
+            Models.IsAccessibleFromGeneratedCode(symbol) &&
+            !symbol.IsAbstract &&
+            !symbol.IsGenericType;
 
         return new RouteModel(
             Models.FullyQualified(symbol),
@@ -146,7 +187,7 @@ internal sealed record RouteModel(
             Models.NamedBoolean(attribute, "Cache"),
             parameterType is null ? null : Models.FullyQualified(parameterType),
             navItem,
-            Models.DerivesFrom(symbol, "Microsoft.UI.Reactor.Core.Component"),
+            isValidComponent,
             symbol.Locations.FirstOrDefault());
     }
 }
@@ -193,7 +234,9 @@ internal sealed record SettingModel(
             owner.ContainingType is null &&
             !owner.IsStatic;
 
-        var ownerIsValid = Models.DerivesFrom(owner, "Killua.DevKit.Settings.DevKitSettings");
+        var ownerIsValid =
+            Models.DerivesFrom(owner, "Killua.DevKit.Settings.DevKitSettings") &&
+            Models.IsAccessibleFromGeneratedCode(owner);
 
         var kind = property.Type.SpecialType switch
         {
@@ -309,4 +352,3 @@ internal sealed record ReferencedCatalogs(string Modules, string Routes, string 
         return "Killua.DevKit.Generated." + Names.Sanitize(assembly.Name);
     }
 }
-

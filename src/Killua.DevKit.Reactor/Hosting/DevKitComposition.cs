@@ -1,9 +1,5 @@
 ﻿namespace Killua.DevKit.Reactor.Hosting;
 
-/// <summary>
-/// Collects generated registration callbacks. Each app assembly's generated module initializer registers its catalogs here
-/// before <c>DevKitApp.Run</c> executes, so no central manifest or reflection is required.
-/// </summary>
 public static class DevKitComposition
 {
     private static readonly List<Action<DevKitBuilder>> s_configure = [];
@@ -14,7 +10,10 @@ public static class DevKitComposition
         ArgumentNullException.ThrowIfNull(configure);
         lock (s_gate)
         {
-            s_configure.Add(configure);
+            if (!s_configure.Contains(configure))
+            {
+                s_configure.Add(configure);
+            }
         }
     }
 
@@ -32,4 +31,3 @@ public static class DevKitComposition
         }
     }
 }
-

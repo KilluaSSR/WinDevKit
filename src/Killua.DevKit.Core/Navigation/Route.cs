@@ -1,15 +1,29 @@
 namespace Killua.DevKit.Navigation;
 
-/// <summary>
-/// Identity of a navigable destination. The argument travels with the route so typed payloads stay attached to the page
-/// they were opened for.
-/// </summary>
-public readonly record struct Route(string Name, object? Argument = null)
+public readonly record struct Route
 {
+    private readonly string? _name;
+
+    public Route(string name, object? argument = null)
+    {
+        _name = name ?? string.Empty;
+        Argument = argument;
+    }
+
+    public string Name => _name ?? string.Empty;
+
+    public object? Argument { get; init; }
+
     public static Route None => new(string.Empty);
+
+    public bool Equals(Route other) =>
+        StringComparer.OrdinalIgnoreCase.Equals(Name, other.Name) &&
+        EqualityComparer<object?>.Default.Equals(Argument, other.Argument);
+
+    public override int GetHashCode() =>
+        HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(Name), Argument);
 }
 
-/// <summary>Optional lifecycle contract for view models or page-scoped objects resolved by DevKit navigation.</summary>
 public interface INavigationAware
 {
     void OnNavigatedTo(object? parameter);

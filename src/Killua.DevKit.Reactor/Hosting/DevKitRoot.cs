@@ -1,34 +1,49 @@
-﻿using Killua.DevKit.Reactor.Components;
+﻿using Killua.DevKit.Localization;
+using Killua.DevKit.Reactor.Components;
 using Killua.DevKit.Reactor.Theming;
 using Microsoft.UI.Reactor;
 using Microsoft.UI.Reactor.Core;
-using Microsoft.UI.Xaml;
+using Microsoft.UI.Reactor.Localization;
 using static Microsoft.UI.Reactor.Factories;
 
 namespace Killua.DevKit.Reactor.Hosting;
 
-/// <summary>
-/// Root component: applies the current theme and backdrop around the application shell and re-renders when the theme
-/// changes.
-/// </summary>
 public sealed class DevKitRoot<TShell> : DevKitComponent
     where TShell : Component, new()
 {
     public override Element Render()
     {
+        var provider = UseServices();
         var theme = UseService<IThemeService>();
+        var localization = UseLocalization();
+        var resourceProvider = UseService<IStringResourceProvider>();
+        var options = UseService<DevKitOptions>();
+        var window = UseWindow();
+
         UseObservable(theme);
 
-        var elementTheme = theme.Mode switch
-        {
-            ThemeMode.Light => ElementTheme.Light,
-            ThemeMode.Dark => ElementTheme.Dark,
-            _ => ElementTheme.Default
-        };
+        var resolvedTitle = options.TitleKey is { Length: > 0 } titleKey
+            ? localization.GetString(titleKey, options.Title ?? options.AppId)
+            : options.Title ?? options.AppId;
 
-        return Component<TShell>()
-            .RequestedTheme(elementTheme)
+        UseEffect(
+            () =>
+            {
+                if (window?.AppWindow is { } appWindow)
+                {
+                    appWindow.Title = resolvedTitle;
+                }
+            },
+            window,
+            resolvedTitle);
+
+        return LocaleProvider(
+                localization.Locale,
+                Component<TShell>(),
+                resourceProvider,
+                localization.DefaultLocale)
+            .Provide(DevKitContexts.Services, provider)
+            .RequestedTheme(theme.Mode.ToElementTheme())
             .Backdrop(theme.Backdrop);
     }
 }
-

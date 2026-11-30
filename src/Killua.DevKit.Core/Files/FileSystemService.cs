@@ -4,10 +4,6 @@ using Killua.DevKit.Security;
 
 namespace Killua.DevKit.Files;
 
-/// <summary>
-/// File and directory access probes. Use this before writing to Program Files, Windows, or other protected locations so
-/// permission failures surface as a structured report instead of an exception deep in an operation.
-/// </summary>
 [DevKitService]
 [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "Registered as a DI service.")]
 public sealed class FileSystemService
@@ -25,8 +21,9 @@ public sealed class FileSystemService
             var parent = FindExistingParent(fullPath);
             Exception? writeError = null;
             var canWrite = parent is not null && TryProbeWriteDirectory(parent, out writeError);
+            var resource = Path.EndsInDirectorySeparator(path) ? AccessResource.Directory : AccessResource.File;
             return new AccessReport(
-                AccessResource.File,
+                resource,
                 fullPath,
                 Exists: false,
                 CanRead: false,
@@ -53,7 +50,7 @@ public sealed class FileSystemService
 
         var fileCanRead = TryProbeFile(fullPath, FileAccess.Read, out var fileReadError);
         var fileCanWrite = TryProbeFile(fullPath, FileAccess.Write, out var fileWriteError);
-        var readOnly = (File.GetAttributes(fullPath) & FileAttributes.ReadOnly) != 0;
+        var readOnly = TryIsReadOnly(fullPath);
         var canDelete = fileCanWrite && !readOnly;
 
         return new AccessReport(
@@ -96,6 +93,18 @@ public sealed class FileSystemService
         }
 
         throw Denied(report.Resource, report.Path, report.Error);
+    }
+
+    private static bool TryIsReadOnly(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0;
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
+        {
+            return false;
+        }
     }
 
     private static bool TryProbeFile(string path, FileAccess access, out Exception? error)
@@ -154,16 +163,6 @@ public sealed class FileSystemService
         {
             error = exception;
             return false;
-        }
-        finally
-        {
-            try
-            {
-                File.Delete(probe);
-            }
-            catch (Exception exception) when (exception is UnauthorizedAccessException or IOException)
-            {
-            }
         }
     }
 

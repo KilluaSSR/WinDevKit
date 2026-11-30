@@ -3,11 +3,7 @@ using Microsoft.Extensions.Logging;
 
 namespace Killua.DevKit.Settings;
 
-/// <summary>
-/// In-memory snapshot with write-through persistence. Reads never touch IO; writes apply immediately and are debounced
-/// to the backend, so the UI thread never waits for disk.
-/// </summary>
-public sealed class SettingsStore : ISettingsStore, IAsyncDisposable
+public sealed class SettingsStore : ISettingsStore, IAsyncDisposable, IDisposable
 {
     private static readonly TimeSpan SaveDelay = TimeSpan.FromMilliseconds(300);
 
@@ -20,7 +16,7 @@ public sealed class SettingsStore : ISettingsStore, IAsyncDisposable
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly Timer _timer;
     private int _dirty;
-    private bool _disposed;
+    private int _disposed;
 
     public SettingsStore(ISettingsBackend backend, JsonSerializerOptions json, ILogger<SettingsStore> logger)
     {
@@ -106,19 +102,40 @@ public sealed class SettingsStore : ISettingsStore, IAsyncDisposable
 
     public async ValueTask FlushAsync(CancellationToken cancellationToken = default)
     {
-        _timer.Change(Timeout.Infinite, Timeout.Infinite);
+        if (Volatile.Read(ref _disposed) == 0)
+        {
+            _timer.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+
         await PersistAsync(force: true, cancellationToken).ConfigureAwait(false);
     }
 
-    public async ValueTask DisposeAsync()
+    public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
-        await FlushAsync().ConfigureAwait(false);
+        _timer.Change(Timeout.Infinite, Timeout.Infinite);
+        if (Volatile.Read(ref _dirty) != 0)
+        {
+            Task.Run(() => PersistAsync(force: true, CancellationToken.None)).GetAwaiter().GetResult();
+        }
+
+        _timer.Dispose();
+        _saveGate.Dispose();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _timer.Change(Timeout.Infinite, Timeout.Infinite);
+        await PersistAsync(force: true, CancellationToken.None).ConfigureAwait(false);
         await _timer.DisposeAsync().ConfigureAwait(false);
         _saveGate.Dispose();
     }
@@ -176,12 +193,18 @@ public sealed class SettingsStore : ISettingsStore, IAsyncDisposable
     private void ScheduleSave()
     {
         Interlocked.Exchange(ref _dirty, 1);
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
-        _timer.Change(SaveDelay, Timeout.InfiniteTimeSpan);
+        try
+        {
+            _timer.Change(SaveDelay, Timeout.InfiniteTimeSpan);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private void SaveInBackground() => _ = SaveAsync();
@@ -192,6 +215,9 @@ public sealed class SettingsStore : ISettingsStore, IAsyncDisposable
         {
             await PersistAsync(force: false, CancellationToken.None).ConfigureAwait(false);
         }
+        catch (ObjectDisposedException)
+        {
+        }
         catch (Exception exception)
         {
             _logger.LogError(exception, "Settings could not be persisted.");
@@ -200,22 +226,21 @@ public sealed class SettingsStore : ISettingsStore, IAsyncDisposable
 
     private async Task PersistAsync(bool force, CancellationToken cancellationToken)
     {
-        if (!force && Interlocked.Exchange(ref _dirty, 0) == 0)
-        {
-            return;
-        }
-
-        Interlocked.Exchange(ref _dirty, 0);
-
-        IReadOnlyDictionary<string, JsonElement> snapshot;
-        lock (_gate)
-        {
-            snapshot = new Dictionary<string, JsonElement>(_raw, StringComparer.Ordinal);
-        }
-
         await _saveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var wasDirty = Interlocked.Exchange(ref _dirty, 0) != 0;
+            if (!force && !wasDirty)
+            {
+                return;
+            }
+
+            IReadOnlyDictionary<string, JsonElement> snapshot;
+            lock (_gate)
+            {
+                snapshot = new Dictionary<string, JsonElement>(_raw, StringComparer.Ordinal);
+            }
+
             await _backend.SaveAsync(snapshot, cancellationToken).ConfigureAwait(false);
         }
         finally

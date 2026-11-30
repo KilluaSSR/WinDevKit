@@ -1,6 +1,5 @@
 namespace Killua.DevKit.Gates;
 
-/// <summary>A composable boolean policy. Use it instead of scattering raw flag checks across features.</summary>
 public interface IGate
 {
     bool IsOpen { get; }
@@ -24,9 +23,23 @@ public sealed class ConstantGate(bool isOpen) : IGate
 
 public static class GateExtensions
 {
-    public static IGate And(this IGate left, IGate right) => new DelegateGate(() => left.IsOpen && right.IsOpen);
+    public static IGate And(this IGate left, IGate right)
+    {
+        ArgumentNullException.ThrowIfNull(left);
+        ArgumentNullException.ThrowIfNull(right);
+        return new DelegateGate(() => left.IsOpen && right.IsOpen);
+    }
 
-    public static IGate Or(this IGate left, IGate right) => new DelegateGate(() => left.IsOpen || right.IsOpen);
+    public static IGate Or(this IGate left, IGate right)
+    {
+        ArgumentNullException.ThrowIfNull(left);
+        ArgumentNullException.ThrowIfNull(right);
+        return new DelegateGate(() => left.IsOpen || right.IsOpen);
+    }
 
-    public static IGate Not(this IGate gate) => new DelegateGate(() => !gate.IsOpen);
+    public static IGate Not(this IGate gate)
+    {
+        ArgumentNullException.ThrowIfNull(gate);
+        return new DelegateGate(() => !gate.IsOpen);
+    }
 }

@@ -1,15 +1,16 @@
-﻿using Microsoft.Extensions.Logging;
-using Killua.DevKit.Reactor.Theming;
+﻿using Killua.DevKit.Reactor.Theming;
+using Microsoft.Extensions.Logging;
 using Microsoft.UI.Reactor.Core;
 
 namespace Killua.DevKit.Reactor.Hosting;
 
-/// <summary>Everything the host needs before the Reactor window is created.</summary>
 public sealed class DevKitOptions
 {
     public required string AppId { get; init; }
 
     public string? Title { get; init; }
+
+    public string? TitleKey { get; init; }
 
     public double Width { get; init; } = 1200;
 
@@ -23,16 +24,25 @@ public sealed class DevKitOptions
 
     public BackdropKind Backdrop { get; init; } = BackdropKind.Mica;
 
-    /// <summary>Defaults to <c>%LOCALAPPDATA%\&lt;AppId&gt;</c>.</summary>
+    public string DefaultLocale { get; init; } = "en-US";
+
+    public string? Locale { get; init; }
+
+    public string? StringsDirectory { get; init; }
+
     public string? DataDirectory { get; init; }
 
-    /// <summary>Restores and saves the window size/position through Reactor's placement store.</summary>
     public bool PersistWindowPlacement { get; init; } = true;
 
+    public bool SingleInstance { get; init; }
+
+    public string? SingleInstanceKey { get; init; }
+
     public bool HandleUnhandledExceptions { get; init; } = true;
+
+    public bool RecoverFromUnhandledUiExceptions { get; init; }
 
     public bool EnableFileLogging { get; init; } = true;
 
     public LogLevel MinimumLogLevel { get; init; } = LogLevel.Information;
 }
-

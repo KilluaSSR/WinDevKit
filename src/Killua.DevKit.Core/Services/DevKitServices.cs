@@ -2,20 +2,21 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace Killua.DevKit.Services;
 
-/// <summary>
-/// Service provider access for types the XAML runtime constructs itself (pages, converters). Prefer constructor injection
-/// everywhere else.
-/// </summary>
 public static class DevKitServices
 {
     private static IServiceProvider? _provider;
 
-    public static bool IsInitialized => _provider is not null;
+    public static bool IsInitialized => Volatile.Read(ref _provider) is not null;
 
     public static IServiceProvider Provider =>
-        _provider ?? throw new InvalidOperationException("DevKit has not been started. Call StartDevKit before resolving services.");
+        Volatile.Read(ref _provider)
+        ?? throw new InvalidOperationException("DevKit has not been started.");
 
-    internal static void Initialize(IServiceProvider provider) => _provider = provider;
+    internal static void Initialize(IServiceProvider provider) =>
+        Volatile.Write(ref _provider, provider);
+
+    internal static void Reset(IServiceProvider provider) =>
+        Interlocked.CompareExchange(ref _provider, null, provider);
 
     public static T GetRequiredService<T>() where T : notnull => Provider.GetRequiredService<T>();
 

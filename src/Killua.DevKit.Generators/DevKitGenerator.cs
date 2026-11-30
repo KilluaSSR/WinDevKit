@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using Microsoft.CodeAnalysis;
@@ -16,7 +17,8 @@ public sealed class DevKitGenerator : IIncrementalGenerator
     private const string ModuleAttribute = "Killua.DevKit.Modules.DevKitModuleAttribute";
     private const string RouteAttributeName = "Killua.DevKit.Navigation.RouteAttribute";
     private const string SettingAttributeName = "Killua.DevKit.Settings.SettingAttribute";
-    private const string ReactorComponentType = "Microsoft.UI.Reactor.Core.Component";
+    private const string LifecycleHandlerFqName = "global::Killua.DevKit.Lifecycle.IAppLifecycleHandler";
+    private const string TranslationSourceFqName = "global::Killua.DevKit.Localization.ITranslationSource";
 
     private static readonly DiagnosticDescriptor ModuleShape = new(
         "DK1001",
@@ -70,6 +72,38 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         "DK1009",
         "Service must be instantiable",
         "'{0}' is marked [DevKitService] but is abstract, static, generic, or has no public constructor",
+        "DevKit.Modules",
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor ScopedServiceUnsupported = new(
+        "DK1010",
+        "Scoped service lifetime is not supported",
+        "'{0}' declares ServiceLifetime.Scoped, which is not supported without a request scope; use Singleton or Transient",
+        "DevKit.Modules",
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor MultipleStartRoutes = new(
+        "DK1011",
+        "Multiple start routes",
+        "Route '{0}' is marked Start = true, but '{1}' is already the start route",
+        "DevKit.Navigation",
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor ParameterizedNavItem = new(
+        "DK1012",
+        "Parameterized route cannot declare a navigation item",
+        "Route '{0}' declares both [NavItem] and [RouteParameter]; shell navigation items only target parameterless routes",
+        "DevKit.Navigation",
+        DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor InvalidServiceType = new(
+        "DK1013",
+        "Service does not implement ServiceType",
+        "'{0}' is not assignable to declared ServiceType '{1}'",
         "DevKit.Modules",
         DiagnosticSeverity.Error,
         isEnabledByDefault: true);
@@ -132,11 +166,11 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         {
             var (((((((moduleModels, routeModels), settingModels), serviceModels), referenced), assembly), application), root) = data;
 
-            var hasCatalogs = !moduleModels.IsEmpty || !routeModels.IsEmpty || !settingModels.IsEmpty || !serviceModels.IsEmpty;
-            EmitNamespaceAttribute(production, assembly, root, hasCatalogs);
-            EmitModuleCatalog(production, assembly, root, moduleModels, serviceModels);
-            EmitRouteCatalog(production, assembly, root, routeModels);
-            EmitSettings(production, assembly, root, settingModels);
+            var hasModules = EmitModuleCatalog(production, assembly, root, moduleModels, serviceModels);
+            var hasRoutes = EmitRouteCatalog(production, assembly, root, routeModels);
+            var hasSettings = EmitSettings(production, assembly, root, settingModels);
+
+            EmitNamespaceAttribute(production, assembly, root, hasModules || hasRoutes || hasSettings);
 
             if (application)
             {
@@ -144,9 +178,9 @@ public sealed class DevKitGenerator : IIncrementalGenerator
                     production,
                     assembly,
                     root,
-                    moduleModels.Length + serviceModels.Length,
-                    routeModels.Length,
-                    settingModels.Length,
+                    hasModules,
+                    hasRoutes,
+                    hasSettings,
                     referenced);
             }
         });
@@ -169,7 +203,7 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         context.AddSource($"GeneratedNamespace.{Names.Sanitize(assemblyName)}.g.cs", SourceText.From(source.ToString(), Encoding.UTF8));
     }
 
-    private static void EmitModuleCatalog(
+    private static bool EmitModuleCatalog(
         SourceProductionContext context,
         string assemblyName,
         string rootNamespace,
@@ -178,37 +212,63 @@ public sealed class DevKitGenerator : IIncrementalGenerator
     {
         if (modules.IsDefaultOrEmpty && services.IsDefaultOrEmpty)
         {
-            return;
+            return false;
         }
 
-        foreach (var invalid in modules.Where(static module => !module.IsValid))
+        var distinctModules = modules
+            .GroupBy(static module => module.TypeName, StringComparer.Ordinal)
+            .Select(static group => group.First())
+            .ToImmutableArray();
+
+        foreach (var invalid in distinctModules.Where(static module => !module.IsValid))
         {
             context.ReportDiagnostic(Diagnostic.Create(ModuleShape, invalid.Location, invalid.TypeName));
         }
 
-        foreach (var invalid in services.Where(static service => !service.IsValid))
+        var distinctServices = services
+            .GroupBy(static service => (service.TypeName, service.ServiceTypeName))
+            .Select(static group => group.First())
+            .ToImmutableArray();
+
+        foreach (var service in distinctServices)
         {
-            context.ReportDiagnostic(Diagnostic.Create(ServiceShape, invalid.Location, invalid.TypeName));
+            if (!service.IsValid)
+            {
+                context.ReportDiagnostic(Diagnostic.Create(ServiceShape, service.Location, service.TypeName));
+                continue;
+            }
+
+            if (service.IsScoped)
+            {
+                context.ReportDiagnostic(Diagnostic.Create(ScopedServiceUnsupported, service.Location, service.TypeName));
+            }
+
+            if (!service.IsServiceTypeValid && service.ServiceTypeName is not null)
+            {
+                context.ReportDiagnostic(Diagnostic.Create(InvalidServiceType, service.Location, service.TypeName, service.ServiceTypeName));
+            }
         }
 
-        var validModules = modules
+        var validModules = distinctModules
             .Where(static module => module.IsValid)
             .OrderBy(static module => module.Order)
             .ThenBy(static module => module.TypeName, StringComparer.Ordinal)
             .ToImmutableArray();
 
-        var validServices = services
-            .Where(static service => service.IsValid)
-            .GroupBy(static service => (service.TypeName, service.ServiceTypeName))
-            .Select(static group => group.First())
+        var validServices = distinctServices
+            .Where(static service => service.IsValid && !service.IsScoped && service.IsServiceTypeValid)
             .OrderBy(static service => service.TypeName, StringComparer.Ordinal)
             .ToImmutableArray();
+
+        if (validModules.IsEmpty && validServices.IsEmpty)
+        {
+            return false;
+        }
 
         var source = new CodeWriter();
         source.Header();
         source.Line("using Microsoft.Extensions.DependencyInjection;");
         source.OpenNamespace(ModulesNamespaceFor(rootNamespace, assemblyName));
-        source.Line("/// <summary>Generated module and service catalog. Do not edit.</summary>");
         source.Line("[global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]");
         source.Line("public static class ModuleCatalog");
         source.OpenBlock();
@@ -226,9 +286,32 @@ public sealed class DevKitGenerator : IIncrementalGenerator
 
         foreach (var service in validServices)
         {
-            source.Line(service.ServiceTypeName is null
-                ? $"services.Add{service.Lifetime}<{service.TypeName}>();"
-                : $"services.Add{service.Lifetime}<{service.ServiceTypeName}, {service.TypeName}>();");
+            if (service.ServiceTypeName is null)
+            {
+                source.Line($"services.Add{service.Lifetime}<{service.TypeName}>();");
+                if (service.IsLifecycleHandler)
+                {
+                    source.Line($"services.AddSingleton<{LifecycleHandlerFqName}>(static provider => provider.GetRequiredService<{service.TypeName}>());");
+                }
+
+                if (service.IsTranslationSource)
+                {
+                    source.Line($"services.AddSingleton<{TranslationSourceFqName}>(static provider => provider.GetRequiredService<{service.TypeName}>());");
+                }
+            }
+            else
+            {
+                source.Line($"services.Add{service.Lifetime}<{service.ServiceTypeName}, {service.TypeName}>();");
+                if (service.IsLifecycleHandler && service.ServiceTypeName != LifecycleHandlerFqName)
+                {
+                    source.Line($"services.AddSingleton<{LifecycleHandlerFqName}>(static provider => ({LifecycleHandlerFqName})provider.GetRequiredService<{service.ServiceTypeName}>());");
+                }
+
+                if (service.IsTranslationSource && service.ServiceTypeName != TranslationSourceFqName)
+                {
+                    source.Line($"services.AddSingleton<{TranslationSourceFqName}>(static provider => ({TranslationSourceFqName})provider.GetRequiredService<{service.ServiceTypeName}>());");
+                }
+            }
         }
 
         source.CloseBlock();
@@ -236,9 +319,10 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         source.CloseNamespace();
 
         context.AddSource($"ModuleCatalog.{Names.Sanitize(assemblyName)}.g.cs", SourceText.From(source.ToString(), Encoding.UTF8));
+        return true;
     }
 
-    private static void EmitRouteCatalog(
+    private static bool EmitRouteCatalog(
         SourceProductionContext context,
         string assemblyName,
         string rootNamespace,
@@ -246,17 +330,24 @@ public sealed class DevKitGenerator : IIncrementalGenerator
     {
         if (routes.IsDefaultOrEmpty)
         {
-            return;
+            return false;
         }
 
-        foreach (var invalid in routes.Where(static route => !route.DerivesFromComponent))
+        var distinctDeclarations = routes
+            .GroupBy(static route => (route.TypeName, route.RouteName))
+            .Select(static group => group.First())
+            .ToImmutableArray();
+
+        foreach (var invalid in distinctDeclarations.Where(static route => !route.DerivesFromComponent))
         {
             context.ReportDiagnostic(Diagnostic.Create(RouteNotComponent, invalid.Location, invalid.TypeName));
         }
 
         var distinct = new List<RouteModel>();
         var seenRoutes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var route in routes)
+        string? firstStartRoute = null;
+
+        foreach (var route in distinctDeclarations)
         {
             if (!route.DerivesFromComponent)
             {
@@ -269,12 +360,31 @@ public sealed class DevKitGenerator : IIncrementalGenerator
                 continue;
             }
 
-            distinct.Add(route);
+            if (route.NavItem is not null && route.ParameterTypeName is not null)
+            {
+                context.ReportDiagnostic(Diagnostic.Create(ParameterizedNavItem, route.Location, route.RouteName));
+            }
+
+            var effectiveRoute = route;
+            if (route.Start)
+            {
+                if (firstStartRoute is null)
+                {
+                    firstStartRoute = route.RouteName;
+                }
+                else
+                {
+                    context.ReportDiagnostic(Diagnostic.Create(MultipleStartRoutes, route.Location, route.RouteName, firstStartRoute));
+                    effectiveRoute = route with { Start = false };
+                }
+            }
+
+            distinct.Add(effectiveRoute);
         }
 
         if (distinct.Count == 0)
         {
-            return;
+            return false;
         }
 
         var constants = new List<(RouteModel Model, string Constant)>();
@@ -285,7 +395,7 @@ public sealed class DevKitGenerator : IIncrementalGenerator
             var suffix = 2;
             while (!usedNames.Add(unique))
             {
-                unique = route.ConstantName + suffix.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                unique = route.ConstantName + suffix.ToString(CultureInfo.InvariantCulture);
                 suffix++;
             }
 
@@ -296,7 +406,6 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         source.Header();
         source.OpenNamespace(NavigationNamespaceFor(rootNamespace, assemblyName));
 
-        source.Line("/// <summary>Generated route names and typed navigation helpers. Do not edit.</summary>");
         source.Line("public static class Routes");
         source.OpenBlock();
         foreach (var (model, constant) in constants)
@@ -327,14 +436,15 @@ public sealed class DevKitGenerator : IIncrementalGenerator
 
         foreach (var (model, _) in constants)
         {
-            var navItem = model.NavItem is null
+            var navItem = model.NavItem is null || model.ParameterTypeName is not null
                 ? "null"
                 : "new global::Killua.DevKit.Navigation.NavItemDescriptor(" +
                   $"{Literals.String(model.RouteName)}, {Literals.String(model.NavItem.Label)}, " +
                   $"{Literals.NullableString(model.NavItem.Icon)}, {model.NavItem.Order}, " +
-                  $"{Literals.NullableString(model.NavItem.Group)}, {(model.NavItem.Footer ? "true" : "false")})";
+                  $"{Literals.NullableString(model.NavItem.Group)}, {(model.NavItem.Footer ? "true" : "false")}, " +
+                  $"{Literals.NullableString(model.NavItem.LabelKey)}, {Literals.NullableString(model.NavItem.GroupKey)})";
 
-            source.Line($"table.Add(new global::Killua.DevKit.Navigation.RouteDescriptor(");
+            source.Line("table.Add(new global::Killua.DevKit.Navigation.RouteDescriptor(");
             source.Indent();
             source.Line($"{Literals.String(model.RouteName)},");
             source.Line($"typeof({model.TypeName}),");
@@ -345,11 +455,11 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         }
 
         source.Line();
-        source.Line("factory.Add(static route => route.Name switch");
+        source.Line("factory.Add(static route => route.Name.ToUpperInvariant() switch");
         source.OpenBlock();
         foreach (var (model, _) in constants)
         {
-            source.Line($"{Literals.String(model.RouteName)} => global::Microsoft.UI.Reactor.Factories.Component<{model.TypeName}>(),");
+            source.Line($"{Literals.String(model.RouteName.ToUpperInvariant())} => global::Microsoft.UI.Reactor.Factories.Component<{model.TypeName}>(),");
         }
 
         source.Line("_ => null");
@@ -363,6 +473,7 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         source.CloseNamespace();
 
         context.AddSource($"RouteCatalog.{Names.Sanitize(assemblyName)}.g.cs", SourceText.From(source.ToString(), Encoding.UTF8));
+        return true;
     }
 
     private static void EmitNavigationExtensions(CodeWriter source, List<(RouteModel Model, string Constant)> routes)
@@ -390,7 +501,7 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         source.CloseBlock();
     }
 
-    private static void EmitSettings(
+    private static bool EmitSettings(
         SourceProductionContext context,
         string assemblyName,
         string rootNamespace,
@@ -398,7 +509,7 @@ public sealed class DevKitGenerator : IIncrementalGenerator
     {
         if (settings.IsDefaultOrEmpty)
         {
-            return;
+            return false;
         }
 
         foreach (var group in settings.GroupBy(static setting => setting.OwnerTypeName, StringComparer.Ordinal))
@@ -410,13 +521,6 @@ public sealed class DevKitGenerator : IIncrementalGenerator
                 continue;
             }
 
-            var source = new CodeWriter();
-            source.Header();
-            source.OpenNamespace(owner.OwnerNamespace);
-
-            source.Line($"partial class {owner.OwnerName}");
-            source.OpenBlock();
-
             var definitions = new List<(SettingModel Model, string Field)>();
             foreach (var setting in group)
             {
@@ -426,14 +530,28 @@ public sealed class DevKitGenerator : IIncrementalGenerator
                     continue;
                 }
 
-                var field = setting.PropertyName + "Setting";
-                definitions.Add((setting, field));
-
                 if (setting.DefaultUnsupported)
                 {
                     context.ReportDiagnostic(Diagnostic.Create(UnsupportedSettingType, setting.Location, setting.PropertyName, setting.ValueTypeName));
                 }
 
+                definitions.Add((setting, setting.PropertyName + "Setting"));
+            }
+
+            if (definitions.Count == 0)
+            {
+                continue;
+            }
+
+            var source = new CodeWriter();
+            source.Header();
+            source.OpenNamespace(owner.OwnerNamespace);
+
+            source.Line($"partial class {owner.OwnerName}");
+            source.OpenBlock();
+
+            foreach (var (setting, field) in definitions)
+            {
                 source.Line(
                     $"public static readonly global::Killua.DevKit.Settings.SettingDefinition<{setting.ValueTypeName}> {field} = " +
                     $"new({Literals.String(setting.Key)}, {setting.DefaultLiteral});");
@@ -449,11 +567,15 @@ public sealed class DevKitGenerator : IIncrementalGenerator
             source.OpenBlock();
             source.Line("switch (key)");
             source.OpenBlock();
-            foreach (var (model, _) in definitions)
+            foreach (var keyGroup in definitions.GroupBy(static item => item.Model.Key, StringComparer.Ordinal))
             {
-                source.Line($"case {Literals.String(model.Key)}:");
+                source.Line($"case {Literals.String(keyGroup.Key)}:");
                 source.Indent();
-                source.Line($"OnPropertyChanged(nameof({model.PropertyName}));");
+                foreach (var (model, _) in keyGroup)
+                {
+                    source.Line($"OnPropertyChanged(nameof({model.PropertyName}));");
+                }
+
                 source.Line("break;");
                 source.Unindent();
             }
@@ -468,10 +590,10 @@ public sealed class DevKitGenerator : IIncrementalGenerator
             context.AddSource(hint, SourceText.From(source.ToString(), Encoding.UTF8));
         }
 
-        EmitSettingsCatalog(context, assemblyName, rootNamespace, settings);
+        return EmitSettingsCatalog(context, assemblyName, rootNamespace, settings);
     }
 
-    private static void EmitSettingsCatalog(
+    private static bool EmitSettingsCatalog(
         SourceProductionContext context,
         string assemblyName,
         string rootNamespace,
@@ -480,7 +602,7 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         var valid = settings.Where(static setting => setting.IsValid && setting.OwnerIsValid).ToImmutableArray();
         if (valid.IsEmpty)
         {
-            return;
+            return false;
         }
 
         var source = new CodeWriter();
@@ -488,7 +610,6 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         source.Line("using Microsoft.Extensions.DependencyInjection;");
         source.OpenNamespace(SettingsNamespaceFor(rootNamespace, assemblyName));
 
-        source.Line("/// <summary>Generated metadata for every [Setting] in this assembly. Do not edit.</summary>");
         source.Line("[global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]");
         source.Line("public static class SettingsCatalog");
         source.OpenBlock();
@@ -533,15 +654,16 @@ public sealed class DevKitGenerator : IIncrementalGenerator
 
         source.CloseNamespace();
         context.AddSource($"SettingsCatalog.{Names.Sanitize(assemblyName)}.g.cs", SourceText.From(source.ToString(), Encoding.UTF8));
+        return true;
     }
 
     private static void EmitModuleInitializer(
         SourceProductionContext context,
         string assemblyName,
         string rootNamespace,
-        int moduleCount,
-        int routeCount,
-        int settingCount,
+        bool hasModules,
+        bool hasRoutes,
+        bool hasSettings,
         ReferencedCatalogs references)
     {
         var current = RootNamespaceFor(rootNamespace, assemblyName);
@@ -549,17 +671,17 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         var routeCatalogs = new List<string>();
         var settingCatalogs = new List<string>();
 
-        if (moduleCount > 0)
+        if (hasModules)
         {
             moduleCatalogs.Add($"global::{current}.Modules.ModuleCatalog");
         }
 
-        if (routeCount > 0)
+        if (hasRoutes)
         {
             routeCatalogs.Add($"global::{current}.Navigation.RouteCatalog");
         }
 
-        if (settingCount > 0)
+        if (hasSettings)
         {
             settingCatalogs.Add($"global::{current}.Settings.SettingsRegistration");
         }
@@ -577,7 +699,6 @@ public sealed class DevKitGenerator : IIncrementalGenerator
         source.Header();
         source.OpenNamespace(current);
 
-        source.Line("/// <summary>Generated bootstrap. Runs before the entry point. Do not edit.</summary>");
         source.Line("[global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]");
         source.Line("internal static class DevKitAutoRegistration");
         source.OpenBlock();
@@ -622,5 +743,3 @@ public sealed class DevKitGenerator : IIncrementalGenerator
     private static string SettingsNamespaceFor(string rootNamespace, string assemblyName) =>
         RootNamespaceFor(rootNamespace, assemblyName) + ".Settings";
 }
-
-

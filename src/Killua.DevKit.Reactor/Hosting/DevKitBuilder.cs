@@ -1,21 +1,22 @@
 ﻿using System.Reflection;
 using System.Text.Json;
+using Killua.DevKit.Lifecycle;
+using Killua.DevKit.Localization;
 using Killua.DevKit.Modules;
 using Killua.DevKit.Navigation;
 using Killua.DevKit.Reactor.Navigation;
 using Killua.DevKit.Reactor.Theming;
 using Killua.DevKit.Settings;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 
 namespace Killua.DevKit.Reactor.Hosting;
 
-/// <summary>Advanced configuration hook. The common options live on <see cref="DevKitOptions"/>.</summary>
 public sealed class DevKitBuilder(Assembly entryAssembly)
 {
     private readonly List<Action<IServiceCollection, IDevKitEnvironment>> _moduleCatalogs = [];
     private readonly List<Action<RouteTable, RouteFactory>> _routeCatalogs = [];
     private readonly List<Action<IServiceCollection>> _settingsCatalogs = [];
+    private readonly DictionaryTranslationSource _translations = new();
 
     public Assembly EntryAssembly { get; } = entryAssembly;
 
@@ -31,9 +32,18 @@ public sealed class DevKitBuilder(Assembly entryAssembly)
 
     internal SettingDefinition<ThemeMode>? ThemeSetting { get; private set; }
 
+    internal SettingDefinition<Microsoft.UI.Reactor.Core.BackdropKind>? BackdropSetting { get; private set; }
+
+    internal SettingDefinition<string>? LocaleSetting { get; private set; }
+
+    internal DictionaryTranslationSource Translations => _translations;
+
     internal List<Action<ISettingsStore>> SettingBindings { get; } = [];
 
-    /// <summary>Applies a persisted setting to a service immediately and again whenever it changes.</summary>
+    internal List<Action<AppActivation, IServiceProvider>> ActivationCallbacks { get; } = [];
+
+    internal List<Func<AppActivation, Route?>> ActivationRoutes { get; } = [];
+
     public DevKitBuilder BindSetting<T>(SettingDefinition<T> definition, Action<T> apply)
     {
         ArgumentNullException.ThrowIfNull(definition);
@@ -61,11 +71,44 @@ public sealed class DevKitBuilder(Assembly entryAssembly)
         return this;
     }
 
-    /// <summary>Keeps <see cref="IThemeService"/> in sync with a persisted theme setting.</summary>
     public DevKitBuilder BindTheme(SettingDefinition<ThemeMode> definition)
     {
         ArgumentNullException.ThrowIfNull(definition);
         ThemeSetting = definition;
+        return this;
+    }
+
+    public DevKitBuilder BindBackdrop(SettingDefinition<Microsoft.UI.Reactor.Core.BackdropKind> definition)
+    {
+        ArgumentNullException.ThrowIfNull(definition);
+        BackdropSetting = definition;
+        return this;
+    }
+
+    public DevKitBuilder BindLocale(SettingDefinition<string> definition)
+    {
+        ArgumentNullException.ThrowIfNull(definition);
+        LocaleSetting = definition;
+        return this;
+    }
+
+    public DevKitBuilder AddTranslations(string locale, IReadOnlyDictionary<string, string> entries, string? scope = null)
+    {
+        _translations.AddRange(locale, entries, scope);
+        return this;
+    }
+
+    public DevKitBuilder OnActivated(Action<AppActivation, IServiceProvider> callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        ActivationCallbacks.Add(callback);
+        return this;
+    }
+
+    public DevKitBuilder MapActivation(Func<AppActivation, Route?> routeMapper)
+    {
+        ArgumentNullException.ThrowIfNull(routeMapper);
+        ActivationRoutes.Add(routeMapper);
         return this;
     }
 
@@ -78,4 +121,3 @@ public sealed class DevKitBuilder(Assembly entryAssembly)
     public void AddSettingsCatalog(Action<IServiceCollection> register) =>
         _settingsCatalogs.Add(register ?? throw new ArgumentNullException(nameof(register)));
 }
-

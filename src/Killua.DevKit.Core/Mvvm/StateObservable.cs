@@ -1,9 +1,5 @@
 namespace Killua.DevKit.Mvvm;
 
-/// <summary>
-/// Minimal replay-one observable used by <see cref="DevKitViewModelBase{TState}"/>. It emits the current state on
-/// subscribe and every subsequent state on the thread that changes it (normally the UI thread).
-/// </summary>
 internal sealed class StateObservable<T>(Func<T> current) : IObservable<T>
 {
     private readonly List<IObserver<T>> _observers = [];
@@ -32,9 +28,22 @@ internal sealed class StateObservable<T>(Func<T> current) : IObservable<T>
             snapshot = [.. _observers];
         }
 
+        List<Exception>? errors = null;
         foreach (var observer in snapshot)
         {
-            observer.OnNext(value);
+            try
+            {
+                observer.OnNext(value);
+            }
+            catch (Exception exception)
+            {
+                (errors ??= []).Add(exception);
+            }
+        }
+
+        if (errors is { Count: > 0 })
+        {
+            throw errors.Count == 1 ? errors[0] : new AggregateException(errors);
         }
     }
 

@@ -3,22 +3,48 @@ using Killua.DevKit.Services;
 
 namespace Killua.DevKit.Settings;
 
-/// <summary>
-/// Base class for generated settings classes. Generated properties read and write through the store; this base forwards
-/// store changes to <see cref="OnSettingChanged"/> so bindings update.
-/// </summary>
-public abstract class DevKitSettings : ObservableObject
+public abstract class DevKitSettings : ObservableObject, IDisposable
 {
+    private readonly ISettingsStore _store;
+    private bool _disposed;
+
     protected DevKitSettings()
+        : this(DevKitServices.GetRequiredService<ISettingsStore>())
     {
-        DevKitServices.GetRequiredService<ISettingsStore>().Changed += OnStoreChanged;
     }
 
-    protected static ISettingsStore Store => DevKitServices.GetRequiredService<ISettingsStore>();
+    protected DevKitSettings(ISettingsStore store)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        _store = store;
+        _store.Changed += OnStoreChanged;
+    }
 
-    private void OnStoreChanged(object? sender, SettingChangedEventArgs args) => OnSettingChanged(args.Key);
+    protected ISettingsStore Store => _store;
+
+    public void Dispose()
+    {
+        Dispose(disposing: true);
+        GC.SuppressFinalize(this);
+    }
+
+    protected virtual void Dispose(bool disposing)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        if (disposing)
+        {
+            _store.Changed -= OnStoreChanged;
+        }
+    }
 
     protected virtual void OnSettingChanged(string key)
     {
     }
+
+    private void OnStoreChanged(object? sender, SettingChangedEventArgs args) => OnSettingChanged(args.Key);
 }

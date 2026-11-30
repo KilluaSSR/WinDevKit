@@ -6,7 +6,9 @@ public sealed record NavItemDescriptor(
     string? IconGlyph = null,
     int Order = 0,
     string? Group = null,
-    bool IsFooter = false)
+    bool IsFooter = false,
+    string? LabelKey = null,
+    string? GroupKey = null)
 {
     public string ItemKey => Route;
 }
@@ -18,12 +20,12 @@ public sealed record RouteDescriptor(
     bool Cache = false,
     bool IsStart = false);
 
-/// <summary>Route metadata registered by generated catalogs. Element creation lives in the UI layer.</summary>
 public sealed class RouteTable
 {
     private readonly Dictionary<string, RouteDescriptor> _routes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<Type, RouteDescriptor> _byComponentType = new();
     private readonly Lock _gate = new();
+    private bool _hasExplicitStart;
 
     public event EventHandler? Changed;
 
@@ -69,10 +71,21 @@ public sealed class RouteTable
                     $"Cannot map it to '{descriptor.ComponentType.FullName}'.");
             }
 
+            if (descriptor.IsStart && _hasExplicitStart)
+            {
+                throw new InvalidOperationException(
+                    $"Route '{descriptor.Name}' cannot be marked as start because '{StartRoute.Name}' is already the start route.");
+            }
+
             _routes.Add(descriptor.Name, descriptor);
             _byComponentType[descriptor.ComponentType] = descriptor;
 
-            if (descriptor.IsStart || StartRoute == Route.None)
+            if (descriptor.IsStart)
+            {
+                StartRoute = new Route(descriptor.Name);
+                _hasExplicitStart = true;
+            }
+            else if (StartRoute == Route.None)
             {
                 StartRoute = new Route(descriptor.Name);
             }
@@ -102,7 +115,6 @@ public sealed class RouteTable
         }
     }
 
-    /// <summary>Resolves a shell tag to a route. Unknown or null tags fall back to the start route.</summary>
     public Route RouteForTag(string? tag) =>
         string.IsNullOrEmpty(tag) ? StartRoute : new Route(tag);
 }

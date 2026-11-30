@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Generic;
+using System.Globalization;
 using Microsoft.CodeAnalysis;
 
 namespace Killua.DevKit.Generators;
@@ -19,12 +19,50 @@ internal static class Models
         return false;
     }
 
-    /// <summary>Matches constructed generic bases such as <c>DevKitViewModelBase&lt;TState&gt;</c>.</summary>
     public static bool DerivesFromNamed(INamedTypeSymbol symbol, string @namespace, string name)
     {
         for (var type = symbol.BaseType; type is not null; type = type.BaseType)
         {
             if (type.Name == name && type.ContainingNamespace.ToDisplayString() == @namespace)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static bool ImplementsInterface(INamedTypeSymbol symbol, string interfaceName)
+    {
+        foreach (var @interface in symbol.AllInterfaces)
+        {
+            if (@interface.ToDisplayString() == interfaceName)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static bool IsAssignableTo(INamedTypeSymbol symbol, ITypeSymbol serviceType)
+    {
+        if (SymbolEqualityComparer.Default.Equals(symbol, serviceType))
+        {
+            return true;
+        }
+
+        for (var type = symbol.BaseType; type is not null; type = type.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(type, serviceType))
+            {
+                return true;
+            }
+        }
+
+        foreach (var @interface in symbol.AllInterfaces)
+        {
+            if (SymbolEqualityComparer.Default.Equals(@interface, serviceType))
             {
                 return true;
             }
@@ -78,7 +116,7 @@ internal static class Models
         {
             if (argument.Key == name && argument.Value.Value is IConvertible convertible)
             {
-                return convertible.ToDouble(System.Globalization.CultureInfo.InvariantCulture);
+                return convertible.ToDouble(CultureInfo.InvariantCulture);
             }
         }
 
@@ -113,4 +151,17 @@ internal static class Models
 
     public static string FullyQualified(ITypeSymbol type) =>
         type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+
+    public static bool IsAccessibleFromGeneratedCode(INamedTypeSymbol symbol)
+    {
+        for (var current = symbol; current is not null; current = current.ContainingType)
+        {
+            if (current.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 }

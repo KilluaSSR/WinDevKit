@@ -1,47 +1,110 @@
 ﻿using System.ComponentModel;
+using Killua.DevKit.Lifecycle;
+using Killua.DevKit.Localization;
 using Killua.DevKit.Mvvm;
 using Killua.DevKit.Navigation;
+using Killua.DevKit.Reactor.Hosting;
 using Killua.DevKit.Services;
+using Killua.DevKit.Threading;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.UI.Reactor.Navigation;
 using Component = Microsoft.UI.Reactor.Core.Component;
-using Element = Microsoft.UI.Reactor.Core.Element;
 
 namespace Killua.DevKit.Reactor.Components;
 
-/// <summary>
-/// Base component that exposes the DevKit hooks. Components resolve services once per instance and re-render when an
-/// observable model changes, which keeps CommunityToolkit view models usable without XAML bindings.
-/// </summary>
 public abstract class DevKitComponent : Component
 {
-    protected T UseService<T>()
-        where T : notnull =>
-        UseMemo(static () => DevKitServices.GetRequiredService<T>(), []);
+    protected IServiceProvider UseServices() =>
+        UseContext(DevKitContexts.Services) ?? DevKitServices.Provider;
 
-    /// <summary>Subscribes to an <see cref="INotifyPropertyChanged"/> model and re-renders when it changes.</summary>
+    protected T UseService<T>()
+        where T : notnull
+    {
+        var provider = UseServices();
+        return UseMemo(() => provider.GetRequiredService<T>(), provider);
+    }
+
+    protected ILocalizationService UseLocalization()
+    {
+        var localization = UseService<ILocalizationService>();
+        return UseObservable(localization);
+    }
+
+    protected IAppLifecycle UseAppLifecycle()
+    {
+        var lifecycle = UseService<IAppLifecycle>();
+        return UseObservable(lifecycle);
+    }
+
     protected T UseModel<T>(T model)
         where T : INotifyPropertyChanged =>
         UseObservable(model);
 
     protected Route UseRoute() => UseNavigation<Route>().CurrentRoute;
 
+    protected Route? UseOptionalRoute()
+    {
+        var (_, bump) = UseReducer(0);
+        var handle = UseContext(DevKitContexts.Navigation);
+        UseEffect(
+            () =>
+            {
+                if (handle is null)
+                {
+                    return static () => { };
+                }
+
+                void OnNavigated(NavigationEventArgs<Route> _) => bump(static value => value + 1);
+                handle.Navigated += OnNavigated;
+                return () => handle.Navigated -= OnNavigated;
+            },
+            handle);
+
+        return handle?.CurrentRoute;
+    }
+
     protected T UseRouteArgs<T>()
     {
         var argument = UseRoute().Argument;
-        return argument is T value
-            ? value
-            : throw new InvalidOperationException($"Route argument is not of type {typeof(T).Name}.");
+        var cached = UseRef<(bool HasValue, T? Value)>((false, default));
+        if (argument is T value)
+        {
+            cached.Current = (true, value);
+            return value;
+        }
+
+        if (cached.Current.HasValue)
+        {
+            return cached.Current.Value!;
+        }
+
+        throw new InvalidOperationException($"Route argument is not of type {typeof(T).Name}.");
     }
 
-    /// <summary>Resolves a CommunityToolkit view model, re-renders on its changes and owns its navigation lifecycle.</summary>
     protected T UseViewModel<T>()
         where T : DevKitViewModelBase
     {
-        var viewModel = UseService<T>();
+        var provider = UseServices();
+        var viewModel = UseMemo(() => provider.GetRequiredService<T>(), provider);
+        var dispatcher = UseMemo(
+            () => provider.GetService<IUiDispatcher>() ?? ImmediateUiDispatcher.Instance,
+            provider);
+        viewModel.AttachDispatcher(dispatcher);
         UseObservable(viewModel);
-        var route = UseRoute();
+
+        var maybeRoute = UseOptionalRoute();
+        var route = maybeRoute ?? Route.None;
+        var hasRouteContext = maybeRoute.HasValue;
+
+        var ownRouteName = UseRef<string?>(null);
+        if (hasRouteContext)
+        {
+            ownRouteName.Current ??= route.Name;
+        }
+
         var active = UseRef(false);
+        var activeRoute = UseRef(Route.None);
 
         void Leave()
         {
@@ -51,27 +114,63 @@ public abstract class DevKitComponent : Component
             }
 
             active.Current = false;
+            activeRoute.Current = Route.None;
             viewModel.OnNavigatedFrom();
             viewModel.CancelLifetime();
+        }
+
+        void Enter(Route target)
+        {
+            if (active.Current)
+            {
+                if (EqualityComparer<Route>.Default.Equals(activeRoute.Current, target))
+                {
+                    return;
+                }
+
+                Leave();
+            }
+
+            active.Current = true;
+            activeRoute.Current = target;
+            viewModel.OnNavigatedTo(target.Argument);
+            _ = RunLifecycleAsync(provider, viewModel, target.Argument);
         }
 
         UseEffect(
             () =>
             {
-                active.Current = true;
-                viewModel.OnNavigatedTo(route.Argument);
-                _ = RunLifecycleAsync(viewModel, route.Argument);
+                if (!hasRouteContext ||
+                    string.Equals(route.Name, ownRouteName.Current, StringComparison.OrdinalIgnoreCase))
+                {
+                    Enter(route);
+                }
+
                 return Leave;
             },
-            viewModel);
+            viewModel,
+            route);
 
-        // Cached pages stay mounted; this covers leaving them without unmounting.
-        UseNavigationLifecycle(onNavigatedFrom: _ => Leave());
+        UseNavigationLifecycle(
+            onNavigatedTo: ctx =>
+            {
+                var target = ctx.Route is Route navigated ? navigated : route;
+                ownRouteName.Current = target.Name;
+                Enter(target);
+            },
+            onNavigatingFrom: ctx =>
+            {
+                if (!viewModel.CanNavigateFrom())
+                {
+                    ctx.Cancel();
+                }
+            },
+            onNavigatedFrom: _ => Leave());
 
         return viewModel;
     }
 
-    private static async Task RunLifecycleAsync(DevKitViewModelBase viewModel, object? argument)
+    private static async Task RunLifecycleAsync(IServiceProvider provider, DevKitViewModelBase viewModel, object? argument)
     {
         try
         {
@@ -82,11 +181,10 @@ public abstract class DevKitComponent : Component
         }
         catch (Exception exception)
         {
-            DevKitServices.GetService<ILoggerFactory>()?.CreateLogger(viewModel.GetType()).LogError(
+            provider.GetService<ILoggerFactory>()?.CreateLogger(viewModel.GetType()).LogError(
                 exception,
                 "OnNavigatedToAsync failed for {ViewModel}",
                 viewModel.GetType().Name);
         }
     }
 }
-
