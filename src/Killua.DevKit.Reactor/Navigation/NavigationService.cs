@@ -78,11 +78,11 @@ internal sealed class NavigationService : INavigationService, INavigationHost
             !string.IsNullOrWhiteSpace(startRoute.Name) &&
             !string.Equals(route.Name, startRoute.Name, StringComparison.OrdinalIgnoreCase))
         {
-            handle.SetState(new NavigationState<Route>([startRoute], route, []));
+            handle.SetState(new NavigationState<Route>(new[] { startRoute }, route, Array.Empty<Route>()));
             return;
         }
 
-        handle.SetState(new NavigationState<Route>([], route, []));
+        handle.SetState(new NavigationState<Route>(Array.Empty<Route>(), route, Array.Empty<Route>()));
     }
 
     public void Attach(NavigationHandle<Route> handle)

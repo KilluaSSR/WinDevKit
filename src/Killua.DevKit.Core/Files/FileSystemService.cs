@@ -4,6 +4,16 @@ using Killua.DevKit.Security;
 
 namespace Killua.DevKit.Files;
 
+/// <summary>
+/// Aggregate byte size and file count measured inside a directory.
+/// </summary>
+public readonly record struct DirectorySizeInfo(ulong TotalBytes, int FileCount);
+
+/// <summary>
+/// Summary of an unlocked-file cleanup pass inside a directory.
+/// </summary>
+public readonly record struct DirectoryCleanResult(ulong FreedBytes, int DeletedFiles, int SkippedFiles);
+
 [DevKitService]
 [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "Registered as a DI service.")]
 public sealed class FileSystemService
@@ -93,6 +103,144 @@ public sealed class FileSystemService
         }
 
         throw Denied(report.Resource, report.Path, report.Error);
+    }
+
+    /// <summary>
+    /// Measures total byte size and file count matching <paramref name="searchPattern"/>, skipping inaccessible entries and reparse points.
+    /// </summary>
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
+    public DirectorySizeInfo MeasureDirectory(string path, string searchPattern = "*", bool recursive = true)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+        {
+            return new DirectorySizeInfo(0UL, 0);
+        }
+
+        ulong total = 0;
+        var count = 0;
+
+        try
+        {
+            var files = Directory.EnumerateFiles(path, searchPattern, new EnumerationOptions
+            {
+                IgnoreInaccessible = true,
+                RecurseSubdirectories = recursive,
+                AttributesToSkip = FileAttributes.ReparsePoint
+            });
+
+            foreach (var file in files)
+            {
+                try
+                {
+                    var info = new FileInfo(file);
+                    if (info.Exists)
+                    {
+                        total += (ulong)Math.Max(0L, info.Length);
+                        count++;
+                    }
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+        catch (Exception)
+        {
+        }
+
+        return new DirectorySizeInfo(total, count);
+    }
+
+    /// <summary>
+    /// Asynchronously measures total byte size and file count matching <paramref name="searchPattern"/>.
+    /// </summary>
+    public Task<DirectorySizeInfo> MeasureDirectoryAsync(
+        string path,
+        string searchPattern = "*",
+        bool recursive = true,
+        CancellationToken cancellationToken = default) =>
+        Task.Run(() => MeasureDirectory(path, searchPattern, recursive), cancellationToken);
+
+    /// <summary>
+    /// Deletes unlocked files matching <paramref name="searchPattern"/> while skipping locked/in-use files and reparse points.
+    /// </summary>
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
+    public Task<DirectoryCleanResult> CleanDirectoryAsync(
+        string path,
+        string searchPattern = "*",
+        bool recursive = true,
+        bool pruneEmptySubdirectories = true,
+        CancellationToken cancellationToken = default) =>
+        Task.Run(
+            () =>
+            {
+                if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+                {
+                    return new DirectoryCleanResult(0UL, 0, 0);
+                }
+
+                ulong freed = 0;
+                var deleted = 0;
+                var skipped = 0;
+
+                IEnumerable<string> files;
+                try
+                {
+                    files = Directory.EnumerateFiles(path, searchPattern, new EnumerationOptions
+                    {
+                        IgnoreInaccessible = true,
+                        RecurseSubdirectories = recursive,
+                        AttributesToSkip = FileAttributes.ReparsePoint
+                    });
+                }
+                catch (Exception)
+                {
+                    return new DirectoryCleanResult(0UL, 0, 0);
+                }
+
+                foreach (var file in files)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var info = new FileInfo(file);
+                        var length = info.Exists ? (ulong)Math.Max(0L, info.Length) : 0UL;
+                        info.Delete();
+                        freed += length;
+                        deleted++;
+                    }
+                    catch (Exception)
+                    {
+                        skipped++;
+                    }
+                }
+
+                if (recursive && pruneEmptySubdirectories)
+                {
+                    PruneEmptyDirectories(path);
+                }
+
+                return new DirectoryCleanResult(freed, deleted, skipped);
+            },
+            cancellationToken);
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
+    private static void PruneEmptyDirectories(string rootDir)
+    {
+        try
+        {
+            foreach (var subDir in Directory.GetDirectories(rootDir))
+            {
+                PruneEmptyDirectories(subDir);
+                if (!Directory.EnumerateFileSystemEntries(subDir).Any())
+                {
+                    Directory.Delete(subDir, recursive: false);
+                }
+            }
+        }
+        catch (Exception)
+        {
+        }
     }
 
     private static bool TryIsReadOnly(string path)

@@ -37,6 +37,111 @@ public sealed class RegistryService
         }
     }
 
+    /// <summary>
+    /// Inspects raw existence, <see cref="RegistryValueKind"/>, unexpanded value, and display summary of a registry target.
+    /// </summary>
+    public RegistryValueInspection Inspect(RegistryPath path, string valueName = "")
+    {
+        try
+        {
+            using var key = OpenKey(path, writable: false);
+            if (key is null)
+            {
+                return new RegistryValueInspection(false, false, null, null, "—");
+            }
+
+            var raw = key.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+            if (raw is null)
+            {
+                return new RegistryValueInspection(true, false, null, null, "(Default / Unset)");
+            }
+
+            var kind = key.GetValueKind(valueName);
+            var summary = FormatRawSummary(raw, kind);
+            return new RegistryValueInspection(true, true, kind, raw, summary);
+        }
+        catch (Exception exception) when (IsAccessFailure(exception))
+        {
+            return new RegistryValueInspection(false, false, null, null, "<Access Denied>");
+        }
+    }
+
+    /// <summary>
+    /// Executes a single declarative <see cref="RegistryMutation"/> against the Windows Registry.
+    /// </summary>
+    public void Apply(RegistryMutation mutation)
+    {
+        ArgumentNullException.ThrowIfNull(mutation);
+
+        switch (mutation.Kind)
+        {
+            case RegistryMutationKind.SetDWord:
+                Write(mutation.Path, mutation.ValueName, mutation.IntValue);
+                break;
+
+            case RegistryMutationKind.SetUInt32DWord:
+                Write(mutation.Path, mutation.ValueName, mutation.UIntValue);
+                break;
+
+            case RegistryMutationKind.SetQWord:
+                Write(mutation.Path, mutation.ValueName, mutation.LongValue);
+                break;
+
+            case RegistryMutationKind.SetString:
+                Write(mutation.Path, mutation.ValueName, mutation.StringValue ?? string.Empty);
+                break;
+
+            case RegistryMutationKind.DeleteValue:
+                DeleteValue(mutation.Path, mutation.ValueName);
+                break;
+
+            case RegistryMutationKind.DeleteKeyTree:
+                DeleteKey(mutation.Path, recursive: true);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Verifies via live registry read-back whether a <see cref="RegistryMutation"/> matches the current OS state.
+    /// </summary>
+    public bool Verify(RegistryMutation mutation)
+    {
+        ArgumentNullException.ThrowIfNull(mutation);
+
+        return mutation.Kind switch
+        {
+            RegistryMutationKind.SetDWord =>
+                TryRead<int>(mutation.Path, mutation.ValueName, out var actualInt) && actualInt == mutation.IntValue,
+
+            RegistryMutationKind.SetUInt32DWord =>
+                TryRead<uint>(mutation.Path, mutation.ValueName, out var actualUInt) && actualUInt == mutation.UIntValue,
+
+            RegistryMutationKind.SetQWord =>
+                TryRead<long>(mutation.Path, mutation.ValueName, out var actualLong) && actualLong == mutation.LongValue,
+
+            RegistryMutationKind.SetString =>
+                TryRead<string>(mutation.Path, mutation.ValueName, out var actualStr) &&
+                string.Equals(actualStr, mutation.StringValue ?? string.Empty, StringComparison.Ordinal),
+
+            RegistryMutationKind.DeleteValue =>
+                !ValueExists(mutation.Path, mutation.ValueName),
+
+            RegistryMutationKind.DeleteKeyTree =>
+                !KeyExists(mutation.Path),
+
+            _ => false
+        };
+    }
+
+    /// <summary>
+    /// Applies a <see cref="RegistryMutation"/> and immediately verifies the resulting physical registry state.
+    /// </summary>
+    public bool ApplyAndVerify(RegistryMutation mutation)
+    {
+        Apply(mutation);
+        return Verify(mutation);
+    }
+
     public T? Read<T>(RegistryPath path, string name, T? fallback = default)
     {
         try
@@ -148,7 +253,7 @@ public sealed class RegistryService
         {
             using var key = CreateKeyCore(path);
         }
-        catch (Exception exception) when (IsAccessFailure(exception))
+        catch (Exception exception) when (exception is UnauthorizedAccessException or SecurityException or IOException)
         {
             throw Denied(path, exception);
         }
@@ -225,6 +330,36 @@ public sealed class RegistryService
             return [];
         }
     }
+
+    internal void WriteRawKind(RegistryPath path, string name, object value, RegistryValueKind kind)
+    {
+        try
+        {
+            using var key = OpenKey(path, writable: true) ?? CreateKeyCore(path);
+            key.SetValue(name, value, kind);
+        }
+        catch (Exception exception) when (IsAccessFailure(exception))
+        {
+            throw Denied(path, exception);
+        }
+    }
+
+    private static string FormatRawSummary(object raw, RegistryValueKind kind) => (raw, kind) switch
+    {
+        (int d, RegistryValueKind.DWord) when d < 0 =>
+            string.Create(CultureInfo.InvariantCulture, $"{unchecked((uint)d)} (0x{unchecked((uint)d):X8})"),
+        (int d, _) =>
+            d.ToString(CultureInfo.InvariantCulture),
+        (long q, _) =>
+            q.ToString(CultureInfo.InvariantCulture),
+        (string s, _) =>
+            s.Length == 0 ? "\"\"" : $"\"{s}\"",
+        (string[] arr, _) =>
+            $"[{string.Join(", ", arr)}]",
+        (byte[] bytes, _) =>
+            $"byte[{bytes.Length}]",
+        _ => raw.ToString() ?? "Present"
+    };
 
     private static RegistryKey? OpenKey(RegistryPath path, bool writable)
     {

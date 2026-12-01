@@ -5,6 +5,7 @@ using Killua.DevKit.Mvvm;
 using Killua.DevKit.Navigation;
 using Killua.DevKit.Reactor.Hosting;
 using Killua.DevKit.Services;
+using Killua.DevKit.Settings;
 using Killua.DevKit.Threading;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -40,6 +41,48 @@ public abstract class DevKitComponent : Component
     protected T UseModel<T>(T model)
         where T : INotifyPropertyChanged =>
         UseObservable(model);
+
+    /// <summary>
+    /// Resolves a <see cref="DevKitSettings"/> singleton from DI and subscribes the component to its property changes.
+    /// </summary>
+    protected T UseSettings<T>()
+        where T : DevKitSettings =>
+        UseModel(UseService<T>());
+
+    /// <summary>
+    /// Subscribes to a standard <see cref="EventHandler"/> source and schedules a thread-safe component re-render when raised.
+    /// </summary>
+    protected void UseEvent(
+        Action<EventHandler> subscribe,
+        Action<EventHandler> unsubscribe,
+        params object[] deps)
+    {
+        var provider = UseServices();
+        var dispatcher = UseMemo(
+            () => provider.GetService<IUiDispatcher>() ?? ImmediateUiDispatcher.Instance,
+            provider);
+        var (_, bump) = UseReducer(0);
+
+        UseEffect(
+            () =>
+            {
+                void Handler(object? _, EventArgs __)
+                {
+                    if (dispatcher.HasThreadAccess)
+                    {
+                        bump(static value => value + 1);
+                    }
+                    else
+                    {
+                        _ = dispatcher.TryEnqueue(() => bump(static value => value + 1));
+                    }
+                }
+
+                subscribe(Handler);
+                return () => unsubscribe(Handler);
+            },
+            deps);
+    }
 
     protected Route UseRoute() => UseNavigation<Route>().CurrentRoute;
 
